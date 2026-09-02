@@ -7,13 +7,16 @@
 #   conda create -n deep-image-matching python=3.9 -y
 #   conda activate deep-image-matching
 #   pip install -r deep_image_matching_requirement.txt
-#   pip install --no-deps python-tsp        # see the note below
+#   pip install --no-deps python-tsp        # optional, see the note below
 #
 # Notes
 # - python-tsp is deliberately NOT listed below. It depends on tsplib95, which requires
 #   networkx~=2.1 and would downgrade the networkx 3.x that Deep Image Matching needs.
 #   Only python_tsp.heuristics is used here and that runs on numpy alone, so install it
 #   with --no-deps.
+#   It is optional for Fine_grined_ll.py: without it the built-in nearest-neighbour +
+#   2-opt solver is used instead (the run reports which solver produced the tour).
+#   pose_rearrange.py does import it unconditionally.
 # - Deep Image Matching is pinned to the commit this pipeline was verified against. It is
 #   required only by Fine_grined_ll.py in its default --fine-grained mode; the
 #   --no-fine-grained mode and pose_rearrange.py need nothing beyond numpy (+ python-tsp).

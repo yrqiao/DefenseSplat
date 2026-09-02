@@ -14,19 +14,31 @@ Fine-grained (`--fine-grained`, the default)
 
 Coarse (`--no-fine-grained`)
 1. Zero `LH`, `HL`, and `HH` entirely, keeping only `LL`. No matching is performed,
-	so Deep Image Matching is not needed and images are processed independently.
+	so Deep Image Matching is not needed, no ordering is required, and images are
+	processed independently.
 
-In fine-grained mode the input folder should already be in the desired
-camera-pose/TSP order, e.g. the order produced by `pose_rearrange.py`.
+Fine-grained mode walks the images in filename order by default. Pass `--poses
+<model>` (or `--order pose`) to instead sequence them along a camera-pose TSP tour,
+so each frame's left-hand-side neighbour is the pose-adjacent camera rather than
+merely the filename-adjacent one. Poses are read straight from a COLMAP model
+(`images.bin` / `images.txt`) or a Blender / NeRF-Synthetic `transforms_*.json`,
+so no separate renaming pass is needed and outputs keep their original file names,
+staying aligned with COLMAP `sparse/`.
+
+Runs in the `deep-image-matching` environment. Only `--fine-grained` needs Deep
+Image Matching; `python-tsp` is optional (a built-in solver is used without it).
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import os
+import random
 import re
 import shutil
+import struct
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -360,11 +372,350 @@ def apply_masks_and_reconstruct(
 	return summary
 
 
+# ---------------------------------------------------------------------------
+# Camera-pose (TSP) ordering
+#
+# Fine-grained filtering keeps only the coefficients that survive a match against
+# each frame's *left-hand-side neighbour*, so the sequence decides what "neighbour"
+# means. Filename order is arbitrary; ordering the frames along a short tour
+# through pose space makes every neighbour the nearest camera, which is what the
+# multi-view consistency argument assumes.
+#
+# Pose distance, on camera-to-world SE(3) poses:
+#     dist(i, j) = w_rot   * geodesic_angle(R_i, R_j)     # rotation term
+#                + w_trans * mean((t_i - t_j) ** 2)       # translation term
+#
+# The tour is a Hamiltonian *cycle*, matching the wrap-around pairing above (the
+# first image's left neighbour is the last one). It is solved with python_tsp's
+# Lin-Kernighan when that package is installed, else with a self-contained
+# nearest-neighbour + 2-opt fallback.
+#
+# Only the ordering changes: outputs keep their original file names, so a COLMAP
+# scene stays aligned with its sparse/ model.
+# ---------------------------------------------------------------------------
+
+ColmapImage = collections.namedtuple("ColmapImage", ["id", "qvec", "tvec", "name"])
+
+
+def _read_record_bytes(fid, num_bytes, format_char_sequence, endian="<"):
+	"""Read and unpack the next bytes from a binary COLMAP file."""
+	return struct.unpack(endian + format_char_sequence, fid.read(num_bytes))
+
+
+def read_colmap_images_binary(path: Path) -> dict[int, ColmapImage]:
+	"""Read camera extrinsics from a COLMAP `images.bin` (2D points are skipped)."""
+	images: dict[int, ColmapImage] = {}
+	with open(path, "rb") as fid:
+		num_reg_images = _read_record_bytes(fid, 8, "Q")[0]
+		for _ in range(num_reg_images):
+			props = _read_record_bytes(fid, 64, "idddddddi")
+			image_id = props[0]
+			qvec = np.array(props[1:5], dtype=np.float64)
+			tvec = np.array(props[5:8], dtype=np.float64)
+			name = ""
+			char = _read_record_bytes(fid, 1, "c")[0]
+			while char != b"\x00":
+				name += char.decode("utf-8")
+				char = _read_record_bytes(fid, 1, "c")[0]
+			num_points2D = _read_record_bytes(fid, 8, "Q")[0]
+			fid.seek(24 * num_points2D, os.SEEK_CUR)
+			images[image_id] = ColmapImage(image_id, qvec, tvec, name)
+	return images
+
+
+def read_colmap_images_text(path: Path) -> dict[int, ColmapImage]:
+	"""Read camera extrinsics from a COLMAP `images.txt`."""
+	images: dict[int, ColmapImage] = {}
+	with open(path, "r", encoding="utf-8") as fid:
+		while True:
+			line = fid.readline()
+			if not line:
+				break
+			line = line.strip()
+			if not line or line.startswith("#"):
+				continue
+			elems = line.split()
+			image_id = int(elems[0])
+			qvec = np.array(tuple(map(float, elems[1:5])), dtype=np.float64)
+			tvec = np.array(tuple(map(float, elems[5:8])), dtype=np.float64)
+			name = elems[9]
+			fid.readline()
+			images[image_id] = ColmapImage(image_id, qvec, tvec, name)
+	return images
+
+
+def resolve_colmap_images_file(colmap_path: Path) -> Path:
+	"""Resolve a user-supplied COLMAP path to a concrete images.bin/.txt file."""
+	path = colmap_path.expanduser().resolve()
+	if path.is_file():
+		return path
+	candidates = [
+		path / "images.bin",
+		path / "images.txt",
+		path / "sparse" / "0" / "images.bin",
+		path / "sparse" / "0" / "images.txt",
+		path / "0" / "images.bin",
+		path / "0" / "images.txt",
+	]
+	for candidate in candidates:
+		if candidate.exists():
+			return candidate
+	raise FileNotFoundError(f"No images.bin/images.txt found under COLMAP path: {colmap_path}")
+
+
+def read_colmap_images(colmap_path: Path) -> dict[int, ColmapImage]:
+	"""Load COLMAP camera extrinsics from a model directory or a direct images file."""
+	images_file = resolve_colmap_images_file(colmap_path)
+	if images_file.suffix == ".bin":
+		return read_colmap_images_binary(images_file)
+	if images_file.suffix == ".txt":
+		return read_colmap_images_text(images_file)
+	raise ValueError(f"Unsupported COLMAP images file (expected .bin/.txt): {images_file}")
+
+
+def qvec_to_rotmat(qvec: np.ndarray) -> np.ndarray:
+	"""Quaternion (w, x, y, z) to rotation matrix, COLMAP convention."""
+	w, x, y, z = qvec
+	return np.array(
+		[
+			[1 - 2 * y * y - 2 * z * z, 2 * x * y - 2 * w * z, 2 * z * x + 2 * w * y],
+			[2 * x * y + 2 * w * z, 1 - 2 * x * x - 2 * z * z, 2 * y * z - 2 * w * x],
+			[2 * z * x - 2 * w * y, 2 * y * z + 2 * w * x, 1 - 2 * x * x - 2 * y * y],
+		]
+	)
+
+
+def c2w_from_colmap(qvec: np.ndarray, tvec: np.ndarray) -> np.ndarray:
+	"""Build a 4x4 camera-to-world matrix from a COLMAP world-to-camera pose."""
+	w2c = np.eye(4, dtype=np.float64)
+	w2c[:3, :3] = qvec_to_rotmat(qvec)
+	w2c[:3, 3] = tvec
+	return np.linalg.inv(w2c)
+
+
+def poses_from_colmap(colmap_path: Path) -> tuple[list[str], np.ndarray]:
+	"""Return image names and camera-to-world matrices from a COLMAP model."""
+	images = read_colmap_images(colmap_path)
+	image_ids = sorted(images)
+	names = [Path(images[i].name).name for i in image_ids]
+	c2w = np.stack([c2w_from_colmap(images[i].qvec, images[i].tvec) for i in image_ids])
+	return names, c2w
+
+
+def poses_from_transforms(
+	path: Path, extension: str, legacy_translation: bool
+) -> tuple[list[str], np.ndarray]:
+	"""Return image names and camera-to-world matrices from a Blender transforms file.
+
+	The stored `transform_matrix` is already camera-to-world in Blender/OpenGL axes
+	(Y up, Z back); columns 1 and 2 are negated to reach the COLMAP convention
+	(Y down, Z forward), matching `readCamerasFromTransforms` in 3DGS.
+
+	`legacy_translation` reproduces the extra transpose that `get_c2w_from_caminfo`
+	applied in `pose_rearrange.ipynb`. It yields a wrong camera centre and is kept
+	only to reproduce orderings generated before the fix.
+	"""
+	with open(path) as file:
+		contents = json.load(file)
+
+	names: list[str] = []
+	mats: list[np.ndarray] = []
+	for frame in contents["frames"]:
+		c2w = np.array(frame["transform_matrix"], dtype=np.float64)
+		c2w[:3, 1:3] *= -1  # Blender/OpenGL -> COLMAP axes
+
+		if legacy_translation:
+			# 3DGS stores R as the c2w rotation and T as the w2c translation; the
+			# notebook then recovered the centre as -R.T @ T instead of -R @ T.
+			rot_c2w = c2w[:3, :3]
+			t_w2c = -rot_c2w.T @ c2w[:3, 3]
+			c2w = c2w.copy()
+			c2w[:3, 3] = -rot_c2w.T @ t_w2c
+
+		names.append(Path(frame["file_path"]).name + extension)
+		mats.append(c2w)
+
+	return names, np.stack(mats)
+
+
+def load_poses(
+	pose_path: Path, blender_extension: str, legacy_translation: bool
+) -> tuple[list[str], np.ndarray]:
+	"""Load poses from a COLMAP model (dir, images.bin, images.txt) or transforms_*.json."""
+	path = pose_path.expanduser()
+	if path.is_file() and path.suffix.lower() == ".json":
+		return poses_from_transforms(path.resolve(), blender_extension, legacy_translation)
+	if legacy_translation:
+		print("Note: --legacy-translation only affects transforms_*.json inputs; ignoring.")
+	return poses_from_colmap(path)
+
+
+def pose_distance_matrix(c2w: np.ndarray, rot_weight: float, trans_weight: float) -> np.ndarray:
+	"""Pairwise `w_rot * geodesic(R_i, R_j) + w_trans * mse(t_i, t_j)` over SE(3) poses.
+
+	The geodesic term is the rotation angle of `R_i @ R_j.T`, which is what the norm
+	of the SO(3) logarithm evaluates to. Computing it directly keeps this on numpy
+	alone. Vectorized over the upper triangle: a per-pair Python loop cost O(n^2)
+	calls and became the bottleneck on scenes with many hundreds of views.
+	"""
+	rot = c2w[:, :3, :3]
+	trans = c2w[:, :3, 3]
+
+	n = len(c2w)
+	i, j = np.triu_indices(n, k=1)
+
+	relative = rot[i] @ np.transpose(rot[j], (0, 2, 1))
+	trace = np.trace(relative, axis1=1, axis2=2)
+	rot_loss = np.arccos(np.clip((trace - 1.0) / 2.0, -1.0, 1.0))
+	trans_loss = ((trans[i] - trans[j]) ** 2).mean(axis=-1)
+	pair = rot_weight * rot_loss + trans_weight * trans_loss
+
+	distance = np.zeros((n, n), dtype=np.float64)
+	distance[i, j] = pair
+	distance[j, i] = pair
+	return distance
+
+
+def _tour_length(distances: np.ndarray, tour: list[int]) -> float:
+	order = np.asarray(tour)
+	return float(distances[order, np.roll(order, -1)].sum())
+
+
+def nearest_neighbour_two_opt(distances: np.ndarray, max_passes: int = 80) -> list[int]:
+	"""Closed-tour TSP heuristic: nearest-neighbour build + 2-opt refinement."""
+	count = distances.shape[0]
+	if count <= 3:
+		return list(range(count))
+
+	unvisited = set(range(1, count))
+	tour = [0]
+	current = 0
+	while unvisited:
+		nxt = min(unvisited, key=lambda j: distances[current, j])
+		unvisited.discard(nxt)
+		tour.append(nxt)
+		current = nxt
+
+	improved = True
+	passes = 0
+	while improved and passes < max_passes:
+		improved = False
+		passes += 1
+		for i in range(count - 1):
+			node_a, node_b = tour[i], tour[i + 1]
+			for k in range(i + 2, count):
+				node_c = tour[k]
+				node_d = tour[(k + 1) % count]
+				if node_d == node_a:
+					continue
+				delta = (distances[node_a, node_c] + distances[node_b, node_d]) - (
+					distances[node_a, node_b] + distances[node_c, node_d]
+				)
+				if delta < -1e-12:
+					tour[i + 1 : k + 1] = tour[i + 1 : k + 1][::-1]
+					improved = True
+					node_b = tour[i + 1]
+	return tour
+
+
+def solve_tsp_order(distances: np.ndarray, seed: int) -> tuple[list[int], str]:
+	"""Return a short closed tour; prefer python_tsp's Lin-Kernighan when installed.
+
+	`solve_tsp_lin_kernighan` draws its random starting tour with `random.sample`,
+	so the standard library generator is what has to be seeded. Seeding numpy alone
+	-- as this function and `pose_rearrange.ipynb` used to -- left the solver
+	non-reproducible: the same seed could yield different tours across runs.
+	"""
+	try:
+		from python_tsp.heuristics import solve_tsp_lin_kernighan
+	except ImportError:
+		return nearest_neighbour_two_opt(distances), "nearest_neighbour+2opt (python_tsp not installed)"
+
+	random.seed(seed)
+	np.random.seed(seed)
+	try:
+		permutation, _ = solve_tsp_lin_kernighan(distances)
+	except Exception as exc:  # noqa: BLE001 - fall back rather than lose the run
+		print(f"  WARNING: Lin-Kernighan failed ({exc!r}); falling back to nearest-neighbour + 2-opt.")
+		return nearest_neighbour_two_opt(distances), "nearest_neighbour+2opt (fallback)"
+	return list(permutation), "lin_kernighan"
+
+
+def order_by_camera_pose(
+	image_paths: list[Path],
+	pose_path: Path,
+	rot_weight: float = 1.0,
+	trans_weight: float = 1.0,
+	start_image: str | None = None,
+	seed: int = 0,
+	blender_extension: str = ".png",
+	legacy_translation: bool = False,
+	verbose: bool = False,
+) -> list[Path]:
+	"""Reorder `image_paths` along a camera-pose TSP tour, keeping their file names."""
+	names, c2w = load_poses(pose_path, blender_extension, legacy_translation)
+	index_by_name = {name: idx for idx, name in enumerate(names)}
+	lower_lookup = {name.lower(): name for name in names}
+
+	matched: list[Path] = []
+	matched_indices: list[int] = []
+	missing: list[Path] = []
+	for path in image_paths:
+		if path.name in index_by_name:
+			matched.append(path)
+			matched_indices.append(index_by_name[path.name])
+		elif path.name.lower() in lower_lookup:
+			matched.append(path)
+			matched_indices.append(index_by_name[lower_lookup[path.name.lower()]])
+		else:
+			missing.append(path)
+
+	if len(matched) < 2:
+		raise ValueError(
+			"Camera-pose ordering needs >=2 input images present in the pose file; "
+			f"matched {len(matched)} of {len(image_paths)}."
+		)
+
+	distances = pose_distance_matrix(c2w[matched_indices], rot_weight, trans_weight)
+	tour, solver = solve_tsp_order(distances, seed)
+	ordered = [matched[i] for i in tour]
+
+	ordered_names = [path.name for path in ordered]
+	if start_image is not None and start_image in ordered_names:
+		pivot = ordered_names.index(start_image)
+	else:
+		if start_image is not None:
+			print(f"  start image '{start_image}' not found among matched frames; using natural-first.")
+		pivot = min(range(len(ordered)), key=lambda i: natural_key(ordered[i]))
+	ordered = ordered[pivot:] + ordered[:pivot]
+
+	mean_step = _tour_length(distances, tour) / len(ordered)
+	print(
+		f"Camera-pose ordering: matched {len(matched)}/{len(image_paths)} images, "
+		f"solver={solver}, mean consecutive pose-distance={mean_step:.5f}."
+	)
+	if missing:
+		print(
+			f"  WARNING: {len(missing)} image(s) lack a pose and were appended in "
+			"filename order; their neighbours are not pose-adjacent."
+		)
+		if verbose:
+			for path in missing:
+				print(f"    - {path.name}")
+		ordered.extend(sorted(missing, key=natural_key))
+
+	return ordered
+
+
 def parse_args() -> argparse.Namespace:
 	parser = argparse.ArgumentParser(
-		description="Use Deep Image Matching on DWT LH/HL/HH bands and reconstruct processed images."
+		description="Filter DWT LH/HL/HH bands (optionally with Deep Image Matching) and reconstruct images."
 	)
-	parser.add_argument("input_folder", type=Path, help="Folder containing pose-rearranged input images.")
+	parser.add_argument(
+		"input_folder",
+		type=Path,
+		help="Folder with input images. Processed in filename order, or camera-pose order when --poses is given.",
+	)
 	parser.add_argument("output_folder", type=Path, help="Folder where processed images will be written.")
 	parser.add_argument(
 		"--fine-grained",
@@ -374,19 +725,53 @@ def parse_args() -> argparse.Namespace:
 		"left-hand-side neighbour (default). With --no-fine-grained, LH/HL/HH are dropped "
 		"entirely and only LL is kept, which needs neither matching nor pose ordering.",
 	)
-	parser.add_argument("--dim-root", type=Path, default=Path("/home/qyr/deep-image-matching"))
-	parser.add_argument("--work-dir", type=Path, default=None, help="Temporary DIM working folder to keep/reuse.")
-	parser.add_argument("--keep-work-dir", action="store_true", help="Do not delete the auto-created temporary work folder.")
-	parser.add_argument("--pipeline", default="superpoint+lightglue", help="Deep Image Matching pipeline.")
-	parser.add_argument("--quality", default="high", choices=["lowest", "low", "medium", "high", "highest"])
-	parser.add_argument("--tiling", default="none", choices=["none", "preselection", "grid", "exhaustive", "preselection_affine_transform"])
-	parser.add_argument("--force-cpu", action="store_true", help="Force DIM to run on CPU.")
-	parser.add_argument("--verbose", action="store_true", help="Enable verbose DIM logs.")
-	parser.add_argument("--wavelet", default="haar", help="PyWavelets wavelet name.")
-	parser.add_argument("--dwt-mode", default="symmetric", help="PyWavelets signal extension mode.")
-	parser.add_argument("--mask-radius", type=int, default=3, help="Radius around each matched coefficient to keep.")
-	parser.add_argument("--min-inliers", type=int, default=1, help="DIM minimum inliers per pair after verification.")
-	parser.add_argument("--min-inlier-ratio", type=float, default=0.0, help="DIM minimum inlier ratio per pair.")
+
+	dim_group = parser.add_argument_group("Deep Image Matching (fine-grained mode only)")
+	dim_group.add_argument("--dim-root", type=Path, default=Path("/home/qyr/deep-image-matching"))
+	dim_group.add_argument("--work-dir", type=Path, default=None, help="Temporary DIM working folder to keep/reuse.")
+	dim_group.add_argument("--keep-work-dir", action="store_true", help="Do not delete the auto-created temporary work folder.")
+	dim_group.add_argument("--pipeline", default="superpoint+lightglue", help="Deep Image Matching pipeline.")
+	dim_group.add_argument("--quality", default="high", choices=["lowest", "low", "medium", "high", "highest"])
+	dim_group.add_argument("--tiling", default="none", choices=["none", "preselection", "grid", "exhaustive", "preselection_affine_transform"])
+	dim_group.add_argument("--force-cpu", action="store_true", help="Force DIM to run on CPU.")
+	dim_group.add_argument("--min-inliers", type=int, default=1, help="DIM minimum inliers per pair after verification.")
+	dim_group.add_argument("--min-inlier-ratio", type=float, default=0.0, help="DIM minimum inlier ratio per pair.")
+
+	dwt_group = parser.add_argument_group("DWT")
+	dwt_group.add_argument("--wavelet", default="haar", help="PyWavelets wavelet name.")
+	dwt_group.add_argument("--dwt-mode", default="symmetric", help="PyWavelets signal extension mode.")
+	dwt_group.add_argument("--mask-radius", type=int, default=3, help="Radius around each matched coefficient to keep.")
+
+	pose_group = parser.add_argument_group("Camera-pose ordering (fine-grained mode only)")
+	pose_group.add_argument(
+		"--poses",
+		"--colmap",
+		dest="poses",
+		type=Path,
+		default=None,
+		help="COLMAP model dir (with images.bin/.txt or sparse/0), a direct images.bin/.txt, "
+		"or a Blender transforms_*.json. Enables camera-pose TSP ordering.",
+	)
+	pose_group.add_argument(
+		"--order",
+		choices=["auto", "filename", "pose"],
+		default="auto",
+		help="Sequencing for left-neighbour matching: 'pose' (needs --poses), 'filename', "
+		"or 'auto' (pose when --poses is given, else filename).",
+	)
+	pose_group.add_argument("--rot-weight", type=float, default=1.0, help="Weight of the geodesic rotation term in the pose distance.")
+	pose_group.add_argument("--trans-weight", type=float, default=1.0, help="Weight of the translation MSE term in the pose distance.")
+	pose_group.add_argument("--start-image", type=str, default=None, help="Filename placed first in the pose-ordered sequence (tour is cyclic; default: natural-first).")
+	pose_group.add_argument("--seed", type=int, default=0, help="Seed for the Lin-Kernighan TSP solver.")
+	pose_group.add_argument("--blender-extension", default=".png", help="Extension appended to file_path entries of a transforms_*.json.")
+	pose_group.add_argument(
+		"--legacy-translation",
+		action="store_true",
+		help="Reproduce the wrong camera centre used by pose_rearrange.ipynb for "
+		"transforms_*.json inputs. Only for reproducing earlier orderings.",
+	)
+
+	parser.add_argument("--verbose", action="store_true", help="Enable verbose DIM logs and per-image warnings.")
 	return parser.parse_args()
 
 
@@ -405,6 +790,30 @@ def main() -> None:
 		raise ValueError(f"No images found in {input_dir}")
 	if args.fine_grained and len(image_paths) < 2:
 		raise ValueError("Fine-grained mode needs at least two images for left-hand-side neighbour matching.")
+
+	ordering_label = "none"
+	if args.fine_grained:
+		if args.order == "pose" and args.poses is None:
+			raise ValueError("--order pose requires --poses pointing to a COLMAP model or a transforms_*.json.")
+		use_pose_order = args.order == "pose" or (args.order == "auto" and args.poses is not None)
+		if use_pose_order:
+			image_paths = order_by_camera_pose(
+				image_paths,
+				args.poses,
+				rot_weight=args.rot_weight,
+				trans_weight=args.trans_weight,
+				start_image=args.start_image,
+				seed=args.seed,
+				blender_extension=args.blender_extension,
+				legacy_translation=args.legacy_translation,
+				verbose=args.verbose,
+			)
+		else:
+			print(f"Filename ordering: {len(image_paths)} images (pass --poses for camera-pose order).")
+		ordering_label = "pose" if use_pose_order else "filename"
+	elif args.poses is not None or args.order == "pose":
+		# Coarse mode zeroes every band, so no image ever looks at a neighbour.
+		print("Coarse mode (--no-fine-grained): images are independent, so the ordering options are ignored.")
 
 	records = [ImageRecord(source_path=path, dim_name=f"{idx:06d}.png") for idx, path in enumerate(image_paths)]
 
@@ -463,6 +872,8 @@ def main() -> None:
 					"output_folder": str(output_dir),
 					"work_dir": str(work_dir) if work_dir is not None else None,
 					"fine_grained": bool(args.fine_grained),
+					"ordering": ordering_label,
+					"poses": str(args.poses) if args.poses is not None else None,
 					"bands": BANDS,
 					"image_count": len(records),
 					"items": summary,

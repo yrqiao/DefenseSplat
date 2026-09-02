@@ -23,7 +23,7 @@ dlc_scripts/**
 
 # vendored third-party docs / GUI viewer / demo media (not needed to run experiments)
 victim/*/SIBR_viewers/
-victim/**/third_party/glm/doc/
-victim/**/third_party/glm/test/
+**/third_party/glm/doc/
+**/third_party/glm/test/
 victim/*/assets/
 victim/mip-splatting/media/

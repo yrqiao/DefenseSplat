@@ -1,0 +1,60 @@
+# Environment for the 3D Gaussian Splatting trainer in this folder (gaussian-splatting/).
+#
+# Frozen from the environment these experiments were actually run in:
+#   Python 3.12.2, PyTorch 2.5.1+cu124, built against CUDA 12.4.
+#
+# ---------------------------------------------------------------------------
+# Setup
+# ---------------------------------------------------------------------------
+#   conda create -n gs python=3.12 -y
+#   conda activate gs
+#   pip install -r gs_requirement.txt
+#
+#   # The three CUDA extensions below are vendored in submodules/ and must be
+#   # compiled locally. They are NOT listed as requirements because pip has to
+#   # build them, and the build needs a CUDA toolkit whose version matches the
+#   # torch wheel above (cu124 here). On this machine /usr/local/cuda points at
+#   # 12.1 and nvcc on PATH is 11.8, so CUDA_HOME has to be set explicitly:
+#   export CUDA_HOME=/usr/local/cuda-12.4
+#   pip install submodules/diff-gaussian-rasterization
+#   pip install submodules/simple-knn
+#   pip install submodules/fused-ssim
+#
+# Notes
+#   * diff-gaussian-rasterization vendors its glm dependency under
+#     third_party/glm/. glm/doc/ and glm/test/ are stripped (18 MB of API docs
+#     and a test suite that the header-only build does not need); glm/glm/ --
+#     the headers nvcc actually includes -- is complete.
+#   * torch==2.5.1 resolves to the cu124 build on PyPI, so no --index-url is
+#     needed. Change it only if your driver requires a different CUDA runtime,
+#     and rebuild the three extensions afterwards.
+#   * fused-ssim is optional: train.py falls back to the pure-PyTorch SSIM in
+#     utils/loss_utils.py when it is missing (FUSED_SSIM_AVAILABLE). The other
+#     two are mandatory.
+#   * gpuinfo only ships pre-releases; the exact pin below installs fine
+#     because PEP 440 allows a pre-release when it is named explicitly.
+#     It shells out to nvidia-smi to write GPU_Memory_Log/gpu_<scene>.log.
+# ---------------------------------------------------------------------------
+
+# --- core ---
+torch==2.5.1
+torchvision==0.20.1
+numpy==1.26.4
+pillow==10.4.0
+plyfile==1.1.2
+tqdm==4.66.5
+
+# --- dataset readers, depth scaling, GPU memory logging ---
+opencv-python==4.11.0.86
+joblib==1.4.2
+gpuinfo==1.0.0a7
+
+# --- building the vendored CUDA extensions in submodules/ ---
+setuptools==75.1.0
+ninja==1.13.0
+
+# --- optional: training curves (train.py degrades gracefully without it) ---
+tensorboard==2.19.0
+
+# --- optional: only needed by the DWT frequency-domain scripts in the repo root ---
+# PyWavelets==1.7.0

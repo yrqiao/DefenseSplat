@@ -89,7 +89,7 @@ First create a conda environment with pytorch-gpu. CUDA version 11.8 recommended
 conda create -n poison_splat python=3.11 -y
 conda activate poison_splat
 conda install pytorch torchvision pytorch-cuda=11.8 -c pytorch -c nvidia -y
-pip install -r requirements.txt
+pip install -r poison_splat_requirement.txt
 ```
 
 ### Download Datasets

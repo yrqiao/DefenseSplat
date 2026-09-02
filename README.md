@@ -10,6 +10,15 @@
 
 <p align="center">
   <a href="https://arxiv.org/abs/2602.19323"><img src="https://img.shields.io/badge/arXiv-2602.19323-b31b1b.svg" alt="Paper"></a>
+  <a href="assets/poster.png"><img src="https://img.shields.io/badge/Poster-ECCV%202026-4c6ef5.svg" alt="Poster"></a>
+</p>
+
+<p align="center">
+  <a href="assets/poster.png"><img src="assets/poster.png" alt="DefenseSplat ECCV 2026 poster" width="100%"></a>
+</p>
+
+<p align="center">
+  <sub>ECCV 2026 poster &nbsp;·&nbsp; <a href="assets/poster.png">full resolution</a></sub>
 </p>
 
 ---
